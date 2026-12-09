@@ -18,7 +18,7 @@ pub use firered::{
 };
 pub use fsmn::{
     DEFAULT_MODELSCOPE_REPO_ID, DEFAULT_MODELSCOPE_REVISION, FeatureTensor, FsmnForwardTiming,
-    FsmnVadDetection, FsmnVadModel, FsmnVadSession, FsmnVadTiming,
+    FsmnVadDetection, FsmnVadModel, FsmnVadScoreStream, FsmnVadSession, FsmnVadTiming,
 };
 pub use types::{
     FIRERED_VAD_SOURCE, FSMN_VAD_SOURCE, VAD_SAMPLE_RATE, VadOptions, annotate_audio,

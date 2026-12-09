@@ -4,6 +4,7 @@ from .vad_burn import (
     FireRedVadSession as FireRedVadSession,
     FireRedVadTiming as FireRedVadTiming,
     FsmnVadModel as FsmnVadModel,
+    FsmnVadScoreStream as FsmnVadScoreStream,
     FsmnVadSession as FsmnVadSession,
     VadDetection as VadDetection,
     VadOptions as VadOptions,

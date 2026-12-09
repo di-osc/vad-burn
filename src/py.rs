@@ -280,6 +280,31 @@ pub struct PyFireRedVadSession {
     inner: FireRedVadSession,
 }
 
+#[pyclass(name = "FsmnVadScoreStream", unsendable)]
+pub struct PyFsmnVadScoreStream {
+    inner: crate::FsmnVadScoreStream,
+}
+
+#[pymethods]
+impl PyFsmnVadScoreStream {
+    fn push(
+        &mut self,
+        py: Python<'_>,
+        samples: Vec<f32>,
+        sample_rate: u32,
+    ) -> PyResult<(usize, Vec<f32>)> {
+        Ok(py.allow_threads(|| self.inner.push(&samples, sample_rate))?)
+    }
+
+    fn finish(&mut self, py: Python<'_>) -> PyResult<(usize, Vec<f32>)> {
+        Ok(py.allow_threads(|| self.inner.finish())?)
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
 #[pyclass(name = "FsmnVadSession", unsendable)]
 pub struct PyFsmnVadSession {
     inner: FsmnVadSession,
@@ -344,6 +369,12 @@ impl PyFsmnVadModel {
         Ok(py
             .allow_threads(|| self.inner.detect_with_timing(&waveform, &options))?
             .into())
+    }
+
+    fn new_score_stream(&self) -> PyFsmnVadScoreStream {
+        PyFsmnVadScoreStream {
+            inner: self.inner.new_score_stream(),
+        }
     }
 
     #[pyo3(signature = (options=None))]
@@ -568,6 +599,7 @@ fn vad_burn(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFsmnVadModel>()?;
     m.add_class::<PyFireRedVadModel>()?;
     m.add_class::<PyFsmnVadSession>()?;
+    m.add_class::<PyFsmnVadScoreStream>()?;
     m.add_class::<PyFireRedVadSession>()?;
     m.add_class::<PyVadOptions>()?;
     m.add_class::<PyVadSegment>()?;

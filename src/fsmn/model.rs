@@ -44,18 +44,37 @@ pub struct FsmnVadSession {
     resamplers: HashMap<AudioChannel, asr_data::StreamingResampler>,
 }
 
-/// 单个声道的流式 FSMN 推理状态。
-struct FsmnVadChannel {
+/// Stateful FSMN inference producing new speech probabilities without segmentation.
+pub struct FsmnVadScoreStream {
+    weights: Arc<BurnFsmnWeights>,
+    inference: FsmnVadInference,
+    frame_index: usize,
+}
+
+struct FsmnVadInference {
     feature_stream: FsmnVadFeatureStream,
     caches: Vec<Tensor<2>>,
+}
+
+/// 单个声道的流式 FSMN 推理状态。
+struct FsmnVadChannel {
+    inference: FsmnVadInference,
     post_processor: FsmnVadStreamingPostProcessor,
-    samples: Vec<f32>,
     pending_samples: Vec<f32>,
     pending_frame_scores: Vec<Vec<f32>>,
     frame_scores: Vec<Vec<f32>>,
 }
 
 impl FsmnVadModel {
+    /// Create an independent mono stream for low-latency frame probabilities.
+    pub fn new_score_stream(&self) -> FsmnVadScoreStream {
+        FsmnVadScoreStream {
+            weights: Arc::clone(&self.weights),
+            inference: FsmnVadInference::new(&self.frontend, &self.weights),
+            frame_index: 0,
+        }
+    }
+
     pub fn from_pretrained(model_dir: impl AsRef<Path>) -> Result<Self> {
         Self::from_pretrained_on_device(model_dir, Device::flex())
     }
@@ -308,7 +327,7 @@ impl FsmnVadSession {
 
     pub fn reset(&mut self) {
         for channel in self.channels.values_mut() {
-            channel.feature_stream.reset();
+            channel.inference.feature_stream.reset();
         }
         self.channels.clear();
         self.resamplers.clear();
@@ -349,10 +368,8 @@ impl FsmnVadSession {
 impl FsmnVadChannel {
     fn new(frontend: &FsmnVadFrontend, weights: &BurnFsmnWeights, options: &VadOptions) -> Self {
         Self {
-            feature_stream: frontend.new_stream(),
-            caches: weights.zero_caches(),
+            inference: FsmnVadInference::new(frontend, weights),
             post_processor: FsmnVadStreamingPostProcessor::new(options.clone()),
-            samples: Vec::new(),
             pending_samples: Vec::new(),
             pending_frame_scores: Vec::new(),
             frame_scores: Vec::new(),
@@ -406,37 +423,90 @@ impl FsmnVadChannel {
         samples: &[f32],
         sample_rate: u32,
     ) -> Result<Vec<Vec<f32>>> {
-        let waveform = Waveform::new(samples.to_vec(), sample_rate);
-        validate_waveform(&waveform)?;
-
-        self.samples.extend_from_slice(samples);
-        let feats = self.feature_stream.push_normalized_f32(samples)?;
-        let [frames, feat_dim] = feats.dims();
-        if feat_dim != FEAT_DIM {
-            bail!("FSMN VAD expects feature dim {FEAT_DIM}, got {feat_dim}");
-        }
-        let frame_scores = if frames > 0 {
-            weights.forward_frame_scores_streaming(feats, &mut self.caches)?
-        } else {
-            Vec::new()
-        };
+        let frame_scores = self.inference.push(weights, samples, sample_rate)?;
         self.frame_scores.extend(frame_scores.clone());
         Ok(frame_scores)
     }
 
     fn next_final_frame_scores(&mut self, weights: &BurnFsmnWeights) -> Result<Vec<Vec<f32>>> {
+        let frame_scores = self.inference.finish(weights)?;
+        self.frame_scores.extend(frame_scores.clone());
+        Ok(frame_scores)
+    }
+}
+
+impl FsmnVadInference {
+    fn new(frontend: &FsmnVadFrontend, weights: &BurnFsmnWeights) -> Self {
+        Self {
+            feature_stream: frontend.new_stream(),
+            caches: weights.zero_caches(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        weights: &BurnFsmnWeights,
+        samples: &[f32],
+        sample_rate: u32,
+    ) -> Result<Vec<Vec<f32>>> {
+        if sample_rate != SAMPLE_RATE {
+            bail!("FSMN VAD expects 16kHz mono audio, got sample_rate={sample_rate}");
+        }
+        let feats = self.feature_stream.push_normalized_f32(samples)?;
+        self.forward(weights, feats)
+    }
+
+    fn finish(&mut self, weights: &BurnFsmnWeights) -> Result<Vec<Vec<f32>>> {
         let feats = self.feature_stream.finish()?;
+        self.forward(weights, feats)
+    }
+
+    fn forward(
+        &mut self,
+        weights: &BurnFsmnWeights,
+        feats: FeatureTensor,
+    ) -> Result<Vec<Vec<f32>>> {
         let [frames, feat_dim] = feats.dims();
         if feat_dim != FEAT_DIM {
             bail!("FSMN VAD expects feature dim {FEAT_DIM}, got {feat_dim}");
         }
-        let frame_scores = if frames > 0 {
-            weights.forward_frame_scores_streaming(feats, &mut self.caches)?
-        } else {
-            Vec::new()
-        };
-        self.frame_scores.extend(frame_scores.clone());
-        Ok(frame_scores)
+        if frames == 0 {
+            return Ok(Vec::new());
+        }
+        weights.forward_frame_scores_streaming(feats, &mut self.caches)
+    }
+}
+
+impl FsmnVadScoreStream {
+    /// Return (first frame index, new speech probabilities) from 16 kHz mono PCM.
+    /// Frame indices are zero based with a step of 160 samples.
+    pub fn push(&mut self, samples: &[f32], sample_rate: u32) -> Result<(usize, Vec<f32>)> {
+        let scores = self.inference.push(&self.weights, samples, sample_rate)?;
+        Ok(self.speech_probabilities(scores))
+    }
+
+    /// Flush the remaining look-ahead frames and reset the stream for reuse.
+    pub fn finish(&mut self) -> Result<(usize, Vec<f32>)> {
+        let scores = self.inference.finish(&self.weights)?;
+        let result = self.speech_probabilities(scores);
+        self.reset();
+        Ok(result)
+    }
+
+    pub fn reset(&mut self) {
+        self.inference.feature_stream.reset();
+        self.inference.caches = self.weights.zero_caches();
+        self.frame_index = 0;
+    }
+
+    fn speech_probabilities(&mut self, scores: Vec<Vec<f32>>) -> (usize, Vec<f32>) {
+        let first_frame_index = self.frame_index;
+        self.frame_index += scores.len();
+        // The weights return only the silence posterior (class 0).
+        (
+            first_frame_index,
+            scores.into_iter().map(|row| 1.0 - row[0]).collect(),
+        )
     }
 }
 
@@ -486,6 +556,37 @@ mod tests {
         let detection = burn.detect_with_timing(&waveform, &options)?;
         assert!(!detection.frame_scores.is_empty());
         assert!(!detection.segments.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn score_stream_matches_legacy_inference_before_speech_ends() -> Result<()> {
+        let Some(model_dir) = default_model_path() else {
+            eprintln!("skipping: FSMN VAD model not found");
+            return Ok(());
+        };
+        let model = FsmnVadModel::from_pretrained(model_dir)?;
+        let waveform = Waveform::from_path(&workspace_root().join("assets/vad_example.wav"))?;
+        let mut stream = model.new_score_stream();
+        let mut legacy = model.new_session(VadOptions::default());
+        let mut total = 0;
+        let mut voiced = false;
+        for samples in waveform.samples[..SAMPLE_RATE as usize].chunks(320) {
+            let (first, scores) = stream.push(samples, SAMPLE_RATE)?;
+            assert_eq!(first, total);
+            assert!(legacy.push(samples, SAMPLE_RATE)?.is_empty());
+            total += scores.len();
+            assert_eq!(total, legacy.frame_scores().len());
+            for (score, row) in scores.iter().zip(&legacy.frame_scores()[first..]) {
+                assert_eq!(*score, 1.0 - row[0]);
+            }
+            voiced |= scores.iter().any(|p| *p > 0.8);
+        }
+        assert!(voiced);
+        let (index, tail) = stream.finish()?;
+        assert_eq!(index, total);
+        assert!(!tail.is_empty());
+        assert_eq!(stream.push(&waveform.samples[..960], SAMPLE_RATE)?.0, 0);
         Ok(())
     }
 
@@ -612,6 +713,7 @@ mod tests {
 
     fn default_model_path() -> Option<PathBuf> {
         [
+            std::env::var_os("VAD_BURN_FSMN_MODEL_DIR").map(PathBuf::from).unwrap_or_default(),
             PathBuf::from(
                 "/workspace/data/models/asr/iic/speech_fsmn_vad_zh-cn-16k-common-pytorch",
             ),

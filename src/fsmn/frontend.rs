@@ -25,8 +25,9 @@ pub struct FsmnVadFeatureStream {
     cmvn_means: Option<FeatureTensor>,
     cmvn_vars: Option<FeatureTensor>,
     fbank: FbankStream,
-    /// 目前累积的全部 fbank 帧，形状 `[rows, n_mels]`。
+    /// 下一次 LFR 推理仍需要的 fbank 帧。
     fbank_frames: FeatureTensor,
+    fbank_offset: usize,
     emitted_lfr_frames: usize,
 }
 
@@ -64,6 +65,7 @@ impl FsmnVadFrontend {
             cmvn_vars: self.cmvn_vars.clone(),
             fbank: FbankStream::new(&self.fbank),
             fbank_frames: Tensor::<2>::zeros([0, self.config.n_mels], &self.device),
+            fbank_offset: 0,
             emitted_lfr_frames: 0,
         }
     }
@@ -163,6 +165,7 @@ impl FsmnVadFeatureStream {
     pub fn reset(&mut self) {
         self.fbank.reset();
         self.fbank_frames = Tensor::<2>::zeros([0, self.config.n_mels], &self.device);
+        self.fbank_offset = 0;
         self.emitted_lfr_frames = 0;
     }
 
@@ -176,7 +179,8 @@ impl FsmnVadFeatureStream {
 
     /// 产出尚未发射的 LFR 帧；`is_final` 时使用末尾不足窗口的残余帧。
     fn next_lfr_frames(&mut self, is_final: bool) -> FeatureTensor {
-        let fbank_rows = self.fbank_frames.dims()[0];
+        let buffered_rows = self.fbank_frames.dims()[0];
+        let fbank_rows = self.fbank_offset + buffered_rows;
         let n_mels = self.config.n_mels;
         let lfr_m = self.config.lfr_m;
         let lfr_n = self.config.lfr_n;
@@ -194,36 +198,37 @@ impl FsmnVadFeatureStream {
             return Tensor::<2>::zeros([0, feat_dim], &self.device);
         }
 
-        // 左侧补 (lfr_m - 1) / 2 行，复制第一帧即可。
         let left_padding_rows = (lfr_m - 1) / 2;
-        let padded_rows = fbank_rows + left_padding_rows;
-        let padded = if left_padding_rows == 0 {
-            self.fbank_frames.clone()
-        } else {
-            let left_pad = self
-                .fbank_frames
-                .clone()
-                .slice([0..1, 0..n_mels])
-                .repeat_dim(0, left_padding_rows);
-            Tensor::cat(vec![left_pad, self.fbank_frames.clone()], 0)
-        };
-
-        // 与离线路径相同的 gather 逻辑，只是只取尚未发射的行。
+        // 与离线路径一致地复制首尾帧。索引从全局位置换算到缓冲区。
         let new_lfr_frames = total_lfr_frames - self.emitted_lfr_frames;
         let mut parts = Vec::with_capacity(lfr_m);
         for m in 0..lfr_m {
             let mut indices = Vec::with_capacity(new_lfr_frames);
             for row in self.emitted_lfr_frames..total_lfr_frames {
-                indices.push(((row * lfr_n + m).min(padded_rows - 1)) as i32);
+                let index = (row * lfr_n + m)
+                    .saturating_sub(left_padding_rows)
+                    .min(fbank_rows - 1);
+                indices.push((index - self.fbank_offset) as i32);
             }
             let indices = Tensor::<1, Int>::from_data(
                 TensorData::new(indices, [new_lfr_frames]).convert::<i32>(),
                 &self.device,
             );
-            parts.push(padded.clone().select(0, indices));
+            parts.push(self.fbank_frames.clone().select(0, indices));
         }
         self.emitted_lfr_frames = total_lfr_frames;
 
+        let next_offset = (total_lfr_frames * lfr_n)
+            .saturating_sub(left_padding_rows)
+            .min(fbank_rows);
+        let discard = next_offset - self.fbank_offset;
+        if discard > 0 {
+            self.fbank_frames = self
+                .fbank_frames
+                .clone()
+                .slice([discard..buffered_rows, 0..n_mels]);
+            self.fbank_offset = next_offset;
+        }
         Tensor::cat(parts, 1)
     }
 

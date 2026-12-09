@@ -166,6 +166,26 @@ class FsmnVadSession:
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
 
+class FsmnVadScoreStream:
+    """Stateful stream of FSMN speech probabilities without segmentation."""
+
+    def push(
+        self, samples: Sequence[float], sample_rate: int
+    ) -> tuple[int, list[float]]:
+        """Return the first frame index and newly available speech probabilities.
+
+        Supply normalized mono float PCM at 16000 Hz. The frame step is 160
+        samples. A small chunk can return no probabilities while look-ahead
+        is still being buffered.
+        """
+        ...
+    def finish(self) -> tuple[int, list[float]]:
+        """Flush remaining look-ahead frames and reset the stream."""
+        ...
+    def reset(self) -> None:
+        """Discard pending audio, caches and frame offsets."""
+        ...
+
 class FsmnVadModel:
     """FSMN VAD model.
 
@@ -229,6 +249,9 @@ class FsmnVadModel:
         """
         ...
 
+    def new_score_stream(self) -> FsmnVadScoreStream:
+        """Create one independent probability stream per audio input."""
+        ...
     def new_session(self, options: Optional[VadOptions] = None) -> FsmnVadSession:
         """Create a stateful streaming VAD session from this loaded model.
 
