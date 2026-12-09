@@ -272,6 +272,19 @@ class FireRedVadSession:
         """Flush an open speech segment, return remaining segments, and reset state."""
         ...
 
+    def push_with_scores(
+        self, samples: Sequence[float], sample_rate: int
+    ) -> tuple[int, list[float], list[VadSegment]]:
+        """Return (first_frame_index, new probabilities, completed segments).
+
+        Consecutive probability frames start 160 samples apart at 16 kHz.
+        The index starts at zero after a reset. A chunk with too few samples
+        for a new frame can return an empty list. Releases the GIL for inference.
+        """
+        ...
+    def finish_with_scores(self) -> tuple[int, list[float], list[VadSegment]]:
+        """Flush the last probabilities and segments, then reset the session."""
+        ...
     def reset(self) -> None:
         """Clear session state, FSMN caches, and cached frame scores."""
         ...

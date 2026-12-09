@@ -166,6 +166,10 @@ vad.annotate(audio, VadOptions())
 `samples` 必须是 16 kHz 单声道、归一化到 `[-1.0, 1.0]` 的浮点 PCM。
 `FsmnVadModel` 可直接替换为 `FireRedVadModel`，离线和流式调用方式保持一致。
 
+FireRed Stream-VAD 的 `push_with_scores()` 同时返回本次新增的逐帧概率和已结束的语音段。每帧起点是 `frame_index * 160` 个采样点，音频为 16 kHz 单声道。短块还未凑够一帧时，概率列表为空。使用 `finish_with_scores()` 取出尾部结果并重置会话。原有 `push()` 和 `finish()` 继续返回语音段。
+
+Python 返回 `(first_frame_index, frame_scores, segments)`，Rust 返回带同名字段的 `FireRedVadBatch`。
+
 ## 开发验证
 
 ```bash

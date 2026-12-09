@@ -442,8 +442,35 @@ impl PyFireRedVadModel {
     }
 }
 
+type PyFireRedVadBatch = (usize, Vec<f32>, Vec<PyVadSegment>);
+
+fn firered_batch(batch: crate::FireRedVadBatch) -> PyFireRedVadBatch {
+    (
+        batch.first_frame_index,
+        batch.frame_scores,
+        batch.segments.into_iter().map(Into::into).collect(),
+    )
+}
+
 #[pymethods]
 impl PyFireRedVadSession {
+    fn push_with_scores(
+        &mut self,
+        py: Python<'_>,
+        samples: Vec<f32>,
+        sample_rate: u32,
+    ) -> PyResult<PyFireRedVadBatch> {
+        Ok(firered_batch(py.allow_threads(|| {
+            self.inner.push_with_scores(&samples, sample_rate)
+        })?))
+    }
+
+    fn finish_with_scores(&mut self, py: Python<'_>) -> PyResult<PyFireRedVadBatch> {
+        Ok(firered_batch(
+            py.allow_threads(|| self.inner.finish_with_scores())?,
+        ))
+    }
+
     fn push(&mut self, samples: Vec<f32>, sample_rate: u32) -> PyResult<Vec<PyVadSegment>> {
         Ok(self
             .inner

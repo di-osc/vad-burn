@@ -47,6 +47,16 @@ pub struct FireRedVadDetection {
     pub timing: FireRedVadTiming,
 }
 
+/// Newly produced Stream-VAD probabilities and completed segments.
+#[derive(Debug, Clone, Default)]
+pub struct FireRedVadBatch {
+    /// Zero-based frame index since the most recent reset. A frame starts
+    /// at `first_frame_index * 160` samples in the mono 16 kHz input.
+    pub first_frame_index: usize,
+    pub frame_scores: Vec<f32>,
+    pub segments: Vec<TimeSpan>,
+}
+
 pub struct FireRedVadModel {
     offline_weights: Arc<FireRedVadWeights>,
     stream_weights: Arc<FireRedVadWeights>,
@@ -76,7 +86,11 @@ impl FireRedVadModel {
         let model_dir = model_dir.as_ref().to_path_buf();
         let model_dirs = FireRedModelDirs::from_path(&model_dir)?;
         let offline_weights = Arc::new(FireRedVadWeights::load(&model_dirs.offline)?);
-        let stream_weights = Arc::new(FireRedVadWeights::load(&model_dirs.stream)?);
+        let stream_weights = if model_dirs.stream == model_dirs.offline {
+            Arc::clone(&offline_weights)
+        } else {
+            Arc::new(FireRedVadWeights::load(&model_dirs.stream)?)
+        };
         Ok(Self {
             offline_weights,
             stream_weights,
@@ -251,14 +265,25 @@ impl FireRedVadSession {
         self.push_channel(AudioChannel::Mono, samples, sample_rate)
     }
 
-    pub fn finish(&mut self) -> Result<Vec<TimeSpan>> {
-        let spans = if self.channels.contains_key(&AudioChannel::Mono) {
-            self.finish_channel(AudioChannel::Mono)?
-        } else {
-            Vec::new()
-        };
+    /// Process a chunk and return only the scores and segments produced by it.
+    /// Scores from this method are not retained in the legacy `frame_scores()` buffer.
+    pub fn push_with_scores(
+        &mut self,
+        samples: &[f32],
+        sample_rate: u32,
+    ) -> Result<FireRedVadBatch> {
+        self.push_channel_with_scores(AudioChannel::Mono, samples, sample_rate)
+    }
+
+    /// Flush the last scores and segments, then reset the stream for reuse.
+    pub fn finish_with_scores(&mut self) -> Result<FireRedVadBatch> {
+        let batch = self.finish_channel_with_scores(AudioChannel::Mono)?;
         self.reset();
-        Ok(spans)
+        Ok(batch)
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<TimeSpan>> {
+        Ok(self.finish_with_scores()?.segments)
     }
 
     pub fn reset(&mut self) {
@@ -293,13 +318,31 @@ impl FireRedVadSession {
         samples: &[f32],
         sample_rate: u32,
     ) -> Result<Vec<TimeSpan>> {
-        let waveform = Waveform::new(samples.to_vec(), sample_rate);
-        validate_waveform(&waveform)?;
+        let batch = self.push_channel_with_scores(channel, samples, sample_rate)?;
+        self.channel_mut(channel)
+            .frame_scores
+            .extend(batch.frame_scores);
+        Ok(batch.segments)
+    }
+
+    fn push_channel_with_scores(
+        &mut self,
+        channel: AudioChannel,
+        samples: &[f32],
+        sample_rate: u32,
+    ) -> Result<FireRedVadBatch> {
+        if sample_rate != SAMPLE_RATE {
+            bail!("FireRedVAD expects 16kHz mono audio, got sample_rate={sample_rate}");
+        }
         let weights = Arc::clone(&self.weights);
-        self.channel_mut(channel).push(&weights, &waveform.samples)
+        self.channel_mut(channel).push(&weights, samples)
     }
 
     fn finish_channel(&mut self, channel: AudioChannel) -> Result<Vec<TimeSpan>> {
+        Ok(self.finish_channel_with_scores(channel)?.segments)
+    }
+
+    fn finish_channel_with_scores(&mut self, channel: AudioChannel) -> Result<FireRedVadBatch> {
         let weights = Arc::clone(&self.weights);
         Ok(self
             .channels
@@ -320,35 +363,38 @@ impl FireRedVadChannel {
         }
     }
 
-    fn push(&mut self, weights: &FireRedVadWeights, samples: &[f32]) -> Result<Vec<TimeSpan>> {
+    fn push(&mut self, weights: &FireRedVadWeights, samples: &[f32]) -> Result<FireRedVadBatch> {
         let feats = self.feature_stream.push(samples)?;
-        let [frames, feat_dim] = feats.dims();
-        if feat_dim != INPUT_DIM {
-            bail!("FireRedVAD expects feature dim {INPUT_DIM}, got {feat_dim}");
-        }
-        if frames == 0 {
-            return Ok(Vec::new());
-        }
-        let probs = weights.forward_probs_streaming(feats, &mut self.caches)?;
-        self.frame_scores.extend_from_slice(&probs);
-        Ok(self.postprocessor.process_probs(&probs))
+        self.predict(weights, feats)
     }
 
-    fn finish(&mut self, weights: &FireRedVadWeights) -> Result<Vec<TimeSpan>> {
+    fn finish(&mut self, weights: &FireRedVadWeights) -> Result<FireRedVadBatch> {
         let feats = self.feature_stream.finish()?;
+        let mut batch = self.predict(weights, feats)?;
+        batch.segments.extend(self.postprocessor.finish());
+        Ok(batch)
+    }
+
+    fn predict(
+        &mut self,
+        weights: &FireRedVadWeights,
+        feats: Tensor<2>,
+    ) -> Result<FireRedVadBatch> {
         let [frames, feat_dim] = feats.dims();
         if feat_dim != INPUT_DIM {
             bail!("FireRedVAD expects feature dim {INPUT_DIM}, got {feat_dim}");
         }
-        let mut segments = if frames == 0 {
+        let first_frame_index = self.postprocessor.frame_cnt;
+        let frame_scores = if frames == 0 {
             Vec::new()
         } else {
-            let probs = weights.forward_probs_streaming(feats, &mut self.caches)?;
-            self.frame_scores.extend_from_slice(&probs);
-            self.postprocessor.process_probs(&probs)
+            weights.forward_probs_streaming(feats, &mut self.caches)?
         };
-        segments.extend(self.postprocessor.finish());
-        Ok(segments)
+        Ok(FireRedVadBatch {
+            first_frame_index,
+            segments: self.postprocessor.process_probs(&frame_scores),
+            frame_scores,
+        })
     }
 }
 
@@ -1437,6 +1483,9 @@ mod tests {
             DEFAULT_FIRERED_MODELSCOPE_REVISION,
         );
         [
+            std::env::var_os("VAD_BURN_FIRERED_MODEL_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| snapshot.clone()),
             snapshot,
             PathBuf::from("/workspace/data/models/asr/xukaituo/FireRedVAD"),
         ]
@@ -1475,6 +1524,52 @@ mod tests {
         }
         segments.extend(session.finish()?);
         Ok(segments)
+    }
+
+    #[test]
+    fn incremental_scores_precede_segment_close() -> Result<()> {
+        let Some(model_dir) = default_model_path() else {
+            eprintln!("skipping: FireRedVAD model not found");
+            return Ok(());
+        };
+        let model = FireRedVadModel::from_pretrained(model_dir)?;
+        let waveform = Waveform::from_path(&workspace_root().join("assets/vad_example.wav"))?;
+        let options = golden_options();
+        let mut session = model.new_session(options.clone());
+        let mut legacy = model.new_session(options);
+        let mut frame_count = 0;
+        let mut scores_before_first_segment = false;
+
+        for samples in waveform.samples[..3 * SAMPLE_RATE as usize].chunks(320) {
+            let batch = session.push_with_scores(samples, SAMPLE_RATE)?;
+            assert_eq!(batch.first_frame_index, frame_count);
+            let legacy_segments = legacy.push(samples, SAMPLE_RATE)?;
+            assert_eq!(
+                golden::span_lines(&batch.segments),
+                golden::span_lines(&legacy_segments)
+            );
+            frame_count += batch.frame_scores.len();
+            assert_eq!(
+                &legacy.frame_scores()[batch.first_frame_index..],
+                batch.frame_scores
+            );
+            assert!(session.frame_scores().is_empty());
+            if batch.segments.is_empty() && batch.frame_scores.iter().any(|&p| p >= 0.8) {
+                scores_before_first_segment = true;
+            }
+        }
+
+        assert!(scores_before_first_segment);
+        let final_batch = session.finish_with_scores()?;
+        assert_eq!(final_batch.first_frame_index, frame_count);
+        assert_eq!(
+            golden::span_lines(&final_batch.segments),
+            golden::span_lines(&legacy.finish()?)
+        );
+        let next = session.push_with_scores(&waveform.samples[..640], SAMPLE_RATE)?;
+        assert_eq!(next.first_frame_index, 0);
+        assert!(!next.frame_scores.is_empty());
+        Ok(())
     }
 
     /// 用示例音频锁定 FireRedVAD 的检测边界，防止特征层改动悄悄改变切分结果。
